@@ -1,12 +1,17 @@
 """Instagram boshqaruv boti (@isamu_ww) — BITTA FAYL. Render Web Service uchun.
+
 aiogram v3, polling + /health. Baza yo'q: hamma sozlama muhit o'zgaruvchilarida (Render Environment).
 
 MAJBURIY: TELEGRAM_BOT_TOKEN, ADMIN_TELEGRAM_IDS (vergul bilan), INSTAGRAM_ACCESS_TOKEN,
           INSTAGRAM_ACCOUNT_ID, AI_API_KEY
 IXTIYORIY: AI_PROVIDER (gemini|openai), AI_MODEL, META_APP_ID, TZ_NAME, POLL_INTERVAL, AUTO_REPLY_DEFAULT,
-           REPLY_LANGUAGE (uz|ru|en|auto), STOP_WORDS, PUBLIC_AI, COMMENT_MAX_AGE_HOURS, GRAPH_VERSION, IG_GRAPH_HOST
-Render: Build `pip install -r requirements.txt`, Start `python main.py`, Health Check Path `/health`.
+           REPLY_LANGUAGE (uz|ru|en|auto), STOP_WORDS, PUBLIC_AI, COMMENT_MAX_AGE_HOURS, GRAPH_VERSION,
+           IG_GRAPH_HOST, CATBOX_USERHASH
+
+Video: bot videoni Catbox'ga yuklaydi -> to'g'ridan-to'g'ri .mp4 havola -> Instagram shu havoladan oladi.
+Render: Build `pip install -r requirements.txt`, Start `python instaai.py`, Health Check Path `/health`.
 """
+
 import asyncio
 import html
 import logging
@@ -23,6 +28,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import BaseFilter, Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -30,14 +36,11 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup,
                            KeyboardButton, LinkPreviewOptions, Message, ReplyKeyboardMarkup)
 
-
-
 # ======================================================================
 # SOZLAMALAR (muhit o'zgaruvchilari)
 # ======================================================================
 try:  # lokal ishlatishda .env faylini o'qiydi (Render'da shart emas)
     from dotenv import load_dotenv
-
     load_dotenv()
 except ImportError:
     pass
@@ -74,6 +77,7 @@ class Config:
     stop_words_default: tuple
     external_url: str
     meta_app_id: str
+    catbox_userhash: str
 
 
 def load_config() -> Config:
@@ -119,6 +123,7 @@ def load_config() -> Config:
         stop_words_default=tuple(w.strip().lower() for w in _env("STOP_WORDS").split(",") if w.strip()),
         external_url=_env("RENDER_EXTERNAL_URL"),
         meta_app_id=_env("META_APP_ID"),
+        catbox_userhash=_env("CATBOX_USERHASH"),
     )
 
 
@@ -142,11 +147,11 @@ class BotState:
         self.auto_reply = cfg.auto_reply_default
         self.language = cfg.reply_language_default if cfg.reply_language_default in ("uz", "ru", "en", "auto") else "uz"
         self.stop_words = set(cfg.stop_words_default)
-        self.history = {}  # user_id -> deque (qisqa suhbat konteksti)
-        self.seen = OrderedDict()  # ko'rib chiqilgan izoh ID lari
-        self.pending = OrderedDict()  # admin javobini kutayotgan izohlar
+        self.history = {}                      # user_id -> deque (qisqa suhbat konteksti)
+        self.seen = OrderedDict()              # ko'rib chiqilgan izoh ID lari
+        self.pending = OrderedDict()           # admin javobini kutayotgan izohlar
         self.recent_replies = deque(maxlen=8)  # takrorlanmaslik uchun oxirgi javoblar
-        self.queue = []  # rejalashtirilgan videolar
+        self.queue = []                        # rejalashtirilgan videolar
         self.next_id = 1
         self.own_username = None
 
@@ -162,9 +167,18 @@ class BotState:
 
 
 # ======================================================================
+# CATBOX (video -> to'g'ridan-to'g'ri MP4 havola)
+# ======================================================================
+CATBOX_API = "https://catbox.moe/user/api.php"
+LITTERBOX_API = "https://litterbox.catbox.moe/resources/internals/api.php"
+DIRECT_MP4_RE = re.compile(r"^https://(files|litter)\.catbox\.moe/[\w.\-]+\.mp4$", re.I)
+MAX_VIDEO_BYTES = 200 * 1024 * 1024  # Catbox limiti
+
+
+# ======================================================================
 # INSTAGRAM GRAPH API KLIENTI
 # ======================================================================
-log = logging.getLogger("instagram")
+log = logging.getLogger("bot")
 
 ACCOUNT_METRICS = [
     "reach", "views", "profile_views", "accounts_engaged",
@@ -178,6 +192,45 @@ class IGError(Exception):
         super().__init__(message)
         self.code = code
         self.status = status
+
+
+async def _catbox_post(session: aiohttp.ClientSession, url: str, data: bytes, filename: str, extra: dict) -> str:
+    form = aiohttp.FormData()
+    for k, v in extra.items():
+        form.add_field(k, v)
+    form.add_field("fileToUpload", data, filename=filename, content_type="video/mp4")
+    async with session.post(url, data=form, timeout=aiohttp.ClientTimeout(total=600)) as r:
+        text = (await r.text()).strip()
+        status = r.status
+    if status != 200 or not text.startswith("https://"):
+        raise IGError(f"{text[:200] or 'HTTP ' + str(status)}")
+    return text
+
+
+async def upload_to_catbox(session: aiohttp.ClientSession, data: bytes, userhash: str = "") -> str:
+    """Videoni Catbox'ga yuklaydi va to'g'ridan-to'g'ri .mp4 havolani qaytaradi.
+    Catbox ishlamasa, Litterbox (72 soatlik vaqtinchalik) ga o'tadi."""
+    if len(data) > MAX_VIDEO_BYTES:
+        raise IGError("Video 200 MB dan katta — Catbox qabul qilmaydi.")
+    extra = {"reqtype": "fileupload"}
+    if userhash:
+        extra["userhash"] = userhash
+    errors = []
+    for attempt in range(2):
+        try:
+            url = await _catbox_post(session, CATBOX_API, data, "reel.mp4", extra)
+            log.info("Catbox havola: %s", url)
+            return url
+        except (IGError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+            errors.append(f"catbox: {e}")
+            await asyncio.sleep(3)
+    try:
+        url = await _catbox_post(session, LITTERBOX_API, data, "reel.mp4", {"reqtype": "fileupload", "time": "72h"})
+        log.info("Litterbox havola: %s", url)
+        return url
+    except (IGError, aiohttp.ClientError, asyncio.TimeoutError) as e:
+        errors.append(f"litterbox: {e}")
+    raise IGError("Video yuklanmadi — " + " | ".join(errors)[:300])
 
 
 class InstagramClient:
@@ -203,7 +256,10 @@ class InstagramClient:
                     if r.status < 400 and "error" not in body:
                         return body
                     err = (body or {}).get("error", {})
-                    last = IGError(err.get("message", f"HTTP {r.status}"), err.get("code"), r.status)
+                    log.error("IG API xato [%s %s] HTTP %s: %s", method, path, r.status, body)
+                    msg = err.get("error_user_msg") or err.get("message") or f"HTTP {r.status}"
+                    detail = f"{msg} (code={err.get('code')}, subcode={err.get('error_subcode')})"
+                    last = IGError(detail, err.get("code"), r.status)
                     # vaqtinchalik xatolar: qayta urinamiz; qolganini darhol qaytaramiz
                     retryable = r.status >= 500 or r.status == 429 or err.get("code") in (1, 2, 4, 17, 32, 613)
                     if not retryable:
@@ -274,7 +330,16 @@ class InstagramClient:
         if video_bytes:
             await self._rupload(container.get("uri") or f"https://rupload.facebook.com/ig-api-upload/{self.version}/{cid}", video_bytes)
         await self._wait_ready(cid)
-        pub = await self._req("POST", f"{self.account_id}/media_publish", data={"creation_id": cid})
+
+        pub = None
+        for i in range(4):  # Instagram ba'zan FINISHED dan keyin ham bir necha soniya "tayyor emas" deydi
+            try:
+                pub = await self._req("POST", f"{self.account_id}/media_publish", data={"creation_id": cid}, retries=1)
+                break
+            except IGError as e:
+                if i == 3 or e.code not in (1, 2, 4, 9007):
+                    raise
+                await asyncio.sleep(10)
         return pub["id"]
 
     async def _rupload(self, url: str, data: bytes):
@@ -323,6 +388,7 @@ class InstagramClient:
             return {d["name"]: d["values"][0]["value"] for d in r.get("data", [])}
         except IGError:
             pass
+
         # birlashtirilgan so'rov xato bersa, har birini alohida olamiz
         async def one(m):
             r = await self._req("GET", f"{media_id}/insights", params={"metric": m}, retries=1)
@@ -335,8 +401,6 @@ class InstagramClient:
 # ======================================================================
 # AI XIZMATI (Gemini / OpenAI)
 # ======================================================================
-log = logging.getLogger("ai")
-
 LANG_NAMES = {
     "uz": "o'zbek tilida (lotin yozuvida)",
     "ru": "rus tilida",
@@ -470,7 +534,6 @@ class AIService:
 # TELEGRAM BOT
 # ======================================================================
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("bot")
 
 cfg = load_config()
 TZ = ZoneInfo(cfg.tz)
@@ -478,6 +541,8 @@ st = BotState(cfg)
 bot: Bot = None
 ig: InstagramClient = None
 ai: AIService = None
+http: aiohttp.ClientSession = None
+
 
 # ============================================================ yordamchilar
 def esc(t) -> str:
@@ -493,6 +558,7 @@ BTN_TOP, BTN_AI = "🏆 Eng yaxshi videolar", "🧠 AI tahlil"
 BTN_COMM, BTN_POST = "💬 Izohlarni tekshirish", "🎬 Video joylash"
 BTN_QUEUE, BTN_SET = "🗓 Navbat", "⚙️ Sozlamalar"
 BTN_CLEAR = "🧹 Suhbatni tozalash"
+
 MAIN_MENU = ReplyKeyboardMarkup(
     keyboard=[
         [KeyboardButton(text=BTN_TODAY), KeyboardButton(text=BTN_WEEK)],
@@ -503,8 +569,8 @@ MAIN_MENU = ReplyKeyboardMarkup(
     ],
     resize_keyboard=True,
 )
-
 MENU_TEXTS = {BTN_TODAY, BTN_WEEK, BTN_TOP, BTN_AI, BTN_COMM, BTN_POST, BTN_QUEUE, BTN_SET, BTN_CLEAR}
+
 _last_err = 0.0
 
 
@@ -562,7 +628,7 @@ class Reply(StatesGroup):
 
 # ============================================================ start / menyu
 WELCOME = ("👋 <b>Instagram boshqaruv boti</b>\n\nPastdagi menyudan foydalaning yoki istalgan savolni yozing — AI javob beradi.\n"
-           "Video yuborsangiz (yoki ochiq video havolasi), uni Reels qilib joylashga tayyorlayman.")
+           "Video yuborsangiz (yoki ochiq video havolasi), uni Catbox orqali MP4 havolaga aylantirib, Reels qilib joylashga tayyorlayman.")
 
 
 @admin.message(CommandStart())
@@ -871,7 +937,8 @@ async def start_post(m: Message, state: FSMContext, source: dict):
 @admin.message(F.text == BTN_POST)
 async def btn_post(m: Message, state: FSMContext):
     await state.clear()
-    await m.answer("🎬 Video faylni yuboring (20 MB gacha) yoki ochiq video havolasini (https://…mp4) yozing.")
+    await m.answer("🎬 Video faylni yuboring (20 MB gacha) yoki ochiq video havolasini (https://…mp4) yozing.\n"
+                   "Bot videoni Catbox'ga yuklab, MP4 havola yaratadi.")
 
 
 @admin.message(F.video | (F.document & F.document.mime_type.startswith("video/")))
@@ -959,7 +1026,7 @@ async def cb_preview(cq: CallbackQuery, state: FSMContext):
         await cq.message.edit_reply_markup(reply_markup=None)
         item = {"source": d["source"], "caption": d.get("caption", "")}
         await state.clear()
-        status = await cq.message.answer("⏳ Instagramga yuklanmoqda… (1-3 daqiqa olishi mumkin)")
+        status = await cq.message.answer("⏳ Video tayyorlanmoqda…")
         await do_publish(item, status)
 
 
@@ -984,42 +1051,72 @@ async def post_when(m: Message, state: FSMContext):
                    "ℹ️ Navbat xotirada saqlanadi: bot qayta ishga tushsa, u tozalanadi.", reply_markup=MAIN_MENU)
 
 
+async def _set_status(status, text: str):
+    if status:
+        try:
+            await status.edit_text(text)
+        except TelegramBadRequest:
+            pass
+
+
+async def get_video_bytes(src: dict) -> bytes:
+    """Manbadan (Telegram fayli yoki havola) video baytlarini oladi."""
+    if src["type"] == "file":
+        try:
+            buf = await bot.download(src["file_id"])
+        except TelegramBadRequest as e:
+            if "too big" in str(e).lower():
+                raise IGError("Video 20 MB dan katta — Telegram bot uni yuklab ola olmaydi. "
+                              "Videoni siqing yoki ochiq havola (https://…mp4) yuboring.")
+            raise
+        return buf.read()
+    async with http.get(src["url"], timeout=aiohttp.ClientTimeout(total=600)) as r:
+        if r.status != 200:
+            raise IGError(f"Havoladan video olinmadi (HTTP {r.status})")
+        data = await r.read()
+    if len(data) < 1024:
+        raise IGError("Havola video emas (juda kichik fayl).")
+    return data
+
+
 async def do_publish(item: dict, status: Message = None):
     try:
         src = item["source"]
-        if src["type"] == "url":
-            media_id = await ig.publish_reel(caption=item["caption"], video_url=src["url"])
+        if src["type"] == "url" and DIRECT_MP4_RE.match(src["url"]):
+            mp4_url = src["url"]  # allaqachon Catbox havolasi
         else:
-            buf = await bot.download(src["file_id"])
-            media_id = await ig.publish_reel(caption=item["caption"], video_bytes=buf.read())
+            await _set_status(status, "⬇️ Video olinmoqda…")
+            data = await get_video_bytes(src)
+            await _set_status(status, f"☁️ Catbox'ga yuklanmoqda… ({len(data) / 1048576:.1f} MB)")
+            mp4_url = await upload_to_catbox(http, data, cfg.catbox_userhash)
+        await _set_status(status, f"📤 Instagramga yuborilmoqda…\n🔗 <code>{esc(mp4_url)}</code>\n(1-3 daqiqa olishi mumkin)")
+        media_id = await ig.publish_reel(caption=item["caption"], video_url=mp4_url)
         link = await ig.permalink(media_id)
-        text = f"✅ <b>Reels joylandi!</b>\n{esc(link)}"
+        text = f"✅ <b>Reels joylandi!</b>\n{esc(link)}\n\n🔗 MP4: <code>{esc(mp4_url)}</code>"
         if status:
             await status.edit_text(text)
         else:
             await notify_admins("🗓 Rejalashtirilgan video joylandi.\n" + text)
     except Exception as e:
-        msg = friendly_err(e)
-        if "too big" in msg.lower():
-            msg = "Fayl Telegram limitidan (20 MB) katta. Videoni ochiq havola sifatida yuboring."
-        text = f"❌ <b>Video joylanmadi:</b>\n<code>{esc(msg)[:600]}</code>"
-        if status:
-            await status.edit_text(text)
-        else:
-            await notify_admins(text)
         log.error("Publish xatosi: %s", e, exc_info=e)
+        text = f"❌ <b>Joylanmadi</b>\n<code>{esc(friendly_err(e))[:900]}</code>"
+        if status:
+            await _set_status(status, text)
+        else:
+            await notify_admins("🗓 Rejalashtirilgan video joylanmadi.\n" + text)
 
 
+# ============================================================ navbat
 async def scheduler_loop():
+    await asyncio.sleep(15)
     while True:
         try:
             now = datetime.now(timezone.utc)
-            due = [i for i in st.queue if i["run_at"] <= now]
-            for item in due:
+            for item in [q for q in st.queue if q["run_at"] <= now]:
                 st.queue.remove(item)
                 await do_publish(item)
         except Exception as e:
-            await report_error("rejalashtiruvchi", e)
+            await report_error("rejalashtirish", e)
         await asyncio.sleep(20)
 
 
@@ -1028,123 +1125,130 @@ async def btn_queue(m: Message, state: FSMContext):
     await state.clear()
     if not st.queue:
         return await m.answer("🗓 Navbat bo'sh.")
-    lines, rows = [], []
-    for i in sorted(st.queue, key=lambda x: x["run_at"]):
-        when = i["run_at"].astimezone(TZ).strftime("%d.%m %H:%M")
-        lines.append(f"#{i['id']} · {when} · {esc((i['caption'] or '(captionsiz)')[:40])}")
-        rows.append([(f"❌ #{i['id']} ni bekor qilish", f"sq:{i['id']}")])
-    await m.answer("🗓 <b>Navbat</b>\n" + "\n".join(lines), reply_markup=ikb(rows))
+    for q in sorted(st.queue, key=lambda x: x["run_at"]):
+        when = q["run_at"].astimezone(TZ).strftime("%d.%m.%Y %H:%M")
+        cap = (q["caption"] or "(captionsiz)")[:150]
+        await m.answer(f"🗓 #{q['id']} — <b>{when}</b>\n{esc(cap)}",
+                       reply_markup=ikb([[("🗑 Bekor qilish", f"qd:{q['id']}")]]))
 
 
-@admin.callback_query(F.data.startswith("sq:"))
-async def cb_queue_cancel(cq: CallbackQuery):
+@admin.callback_query(F.data.startswith("qd:"))
+async def cb_queue_delete(cq: CallbackQuery):
     qid = int(cq.data.split(":")[1])
-    st.queue = [i for i in st.queue if i["id"] != qid]
-    await cq.answer(f"#{qid} bekor qilindi")
+    before = len(st.queue)
+    st.queue = [q for q in st.queue if q["id"] != qid]
     await cq.message.edit_reply_markup(reply_markup=None)
+    await cq.answer("Bekor qilindi" if len(st.queue) < before else "Topilmadi")
 
 
 # ============================================================ sozlamalar
-def settings_text() -> str:
-    style = STYLES[st.style][0]
-    return ("⚙️ <b>Sozlamalar</b>\n"
-            f"Avto-javob: <b>{'ON ✅' if st.auto_reply else 'OFF ⛔'}</b>\n"
-            f"AI uslubi: <b>{style}</b>\n"
-            f"Javob tili: <b>{st.language}</b>\n"
-            f"Stop-so'zlar: <b>{esc(', '.join(sorted(st.stop_words)) or '—')}</b>")
-
-
-def settings_kb() -> InlineKeyboardMarkup:
-    keys = list(STYLES)
-    style_rows = [[(("• " if k == st.style else "") + STYLES[k][0], f"set:style:{k}") for k in keys[i:i + 2]] for i in range(0, len(keys), 2)]
-    lang_row = [(("• " if st.language == c else "") + c.upper(), f"set:lang:{c}") for c in ("uz", "ru", "en", "auto")]
-    return ikb([[(f"Avto-javob: {'ON → OFF qilish' if st.auto_reply else 'OFF → ON qilish'}", "set:auto")]] + style_rows + [lang_row,
-                [("✍️ Maxsus prompt", "set:prompt"), ("⛔ Stop-so'zlar", "set:stop")], [("🔎 Ulanishni tekshirish", "set:check")]])
+def settings_view():
+    text = (
+        "⚙️ <b>Sozlamalar</b>\n\n"
+        f"🤖 Avto-javob: <b>{'YOQILGAN ✅' if st.auto_reply else 'O‘CHIQ ⛔'}</b>\n"
+        f"🎨 Uslub: <b>{esc(STYLES[st.style][0])}</b>\n"
+        f"🌐 Til: <b>{esc(st.language)}</b>\n"
+        f"⛔ Stop-so'zlar: {esc(', '.join(sorted(st.stop_words)) or '—')}\n"
+        f"⏱ Izoh tekshiruvi: har {cfg.poll_interval} soniyada"
+    )
+    kb = ikb([
+        [(f"🤖 Avto-javobni {'o‘chirish' if st.auto_reply else 'yoqish'}", "cf:auto")],
+        [("🎨 Uslub", "cf:style"), ("🌐 Til", "cf:lang")],
+        [("⛔ Stop-so'zlar", "cf:stop")],
+        [("🔌 Ulanishni tekshirish", "cf:check")],
+    ])
+    return text, kb
 
 
 @admin.message(F.text == BTN_SET)
 async def btn_settings(m: Message, state: FSMContext):
     await state.clear()
-    await m.answer(settings_text(), reply_markup=settings_kb())
+    text, kb = settings_view()
+    await m.answer(text, reply_markup=kb)
 
 
-@admin.callback_query(F.data.startswith("set:"))
+@admin.callback_query(F.data.startswith("cf:"))
 async def cb_settings(cq: CallbackQuery, state: FSMContext):
-    parts = cq.data.split(":")
-    action = parts[1]
+    action = cq.data.split(":")[1]
     if action == "auto":
         st.auto_reply = not st.auto_reply
-    elif action == "style":
-        st.style = parts[2]
-        if st.style == "custom" and not st.custom_prompt:
-            await state.set_state(Cfg.prompt)
-            await cq.message.answer("✍️ Maxsus system promptni yozing (AI qanday gapirishi kerak):")
-    elif action == "lang":
-        st.language = parts[2]
-    elif action == "prompt":
-        await state.set_state(Cfg.prompt)
-        await cq.answer()
-        return await cq.message.answer("✍️ Maxsus system promptni yozing (AI qanday gapirishi kerak):")
-    elif action == "stop":
+        text, kb = settings_view()
+        await cq.message.edit_text(text, reply_markup=kb)
+        return await cq.answer("Avto-javob " + ("yoqildi" if st.auto_reply else "o'chirildi"))
+    if action == "style":
+        rows = [[(name, f"cs:{key}")] for key, (name, _) in STYLES.items()]
+        await cq.message.edit_text("🎨 Javob uslubini tanlang:", reply_markup=ikb(rows))
+        return await cq.answer()
+    if action == "lang":
+        rows = [[("🇺🇿 O'zbekcha", "cl:uz"), ("🇷🇺 Русский", "cl:ru")], [("🇬🇧 English", "cl:en"), ("🌐 Avto", "cl:auto")]]
+        await cq.message.edit_text("🌐 Javob tilini tanlang:", reply_markup=ikb(rows))
+        return await cq.answer()
+    if action == "stop":
         await state.set_state(Cfg.stopwords)
-        await cq.answer()
-        return await cq.message.answer("⛔ Stop-so'zlarni vergul bilan yozing. O'chirish uchun oldiga «-» qo'ying (<code>-so'z</code>), hammasini tozalash: <code>tozalash</code>")
-    elif action == "check":
+        await cq.message.answer("⛔ Stop-so'zlarni vergul bilan yozing (masalan: <code>spam, reklama, link</code>).\n"
+                                "Tozalash uchun <code>-</code> yuboring.")
+        return await cq.answer()
+    if action == "check":
         await cq.answer("Tekshirilmoqda…")
-        return await cq.message.answer(await connection_report())
-    await cq.answer()
-    try:
-        await cq.message.edit_text(settings_text(), reply_markup=settings_kb())
-    except Exception:
-        pass
+        await cq.message.answer(await connection_report())
+
+
+@admin.callback_query(F.data.startswith("cs:"))
+async def cb_style(cq: CallbackQuery, state: FSMContext):
+    key = cq.data.split(":")[1]
+    if key not in STYLES:
+        return await cq.answer()
+    st.style = key
+    if key == "custom":
+        await state.set_state(Cfg.prompt)
+        await cq.message.answer("✍️ Maxsus uslub ko'rsatmasini yozing (masalan: «Yosh, hazilkash, qisqa gapir»):")
+        return await cq.answer()
+    text, kb = settings_view()
+    await cq.message.edit_text(text, reply_markup=kb)
+    await cq.answer("Saqlandi")
+
+
+@admin.callback_query(F.data.startswith("cl:"))
+async def cb_lang(cq: CallbackQuery):
+    code = cq.data.split(":")[1]
+    if code in ("uz", "ru", "en", "auto"):
+        st.language = code
+    text, kb = settings_view()
+    await cq.message.edit_text(text, reply_markup=kb)
+    await cq.answer("Saqlandi")
 
 
 @admin.message(Cfg.prompt, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_TEXTS))
 async def set_prompt(m: Message, state: FSMContext):
-    st.custom_prompt, st.style = m.text.strip(), "custom"
+    st.custom_prompt = m.text.strip()[:1000]
+    st.style = "custom"
     await state.clear()
-    await m.answer("✅ Maxsus prompt saqlandi (bot qayta ishga tushguncha).", reply_markup=MAIN_MENU)
+    await m.answer("✅ Maxsus uslub saqlandi.", reply_markup=MAIN_MENU)
 
 
 @admin.message(Cfg.stopwords, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_TEXTS))
 async def set_stopwords(m: Message, state: FSMContext):
-    txt = m.text.strip()
-    if txt.lower() == "tozalash":
-        st.stop_words.clear()
-    else:
-        for w in re.split(r"[,\n]+", txt):
-            w = w.strip().lower()
-            if w.startswith("-"):
-                st.stop_words.discard(w[1:].strip())
-            elif w:
-                st.stop_words.add(w)
+    raw = m.text.strip()
+    st.stop_words = set() if raw == "-" else {w.strip().lower() for w in raw.split(",") if w.strip()}
     await state.clear()
-    await m.answer(f"✅ Stop-so'zlar: {esc(', '.join(sorted(st.stop_words)) or '—')}", reply_markup=MAIN_MENU)
-
-
-# ============================================================ AI suhbat
-_last_msg = {}
+    await m.answer("✅ Stop-so'zlar: " + (esc(", ".join(sorted(st.stop_words))) or "bo'sh"), reply_markup=MAIN_MENU)
 
 
 @admin.message(F.text == BTN_CLEAR)
-@chat.message(F.text == BTN_CLEAR)
-async def clear_history(m: Message, state: FSMContext):
+async def btn_clear(m: Message, state: FSMContext):
     await state.clear()
     st.history.pop(m.from_user.id, None)
-    await m.answer("🧹 Suhbat tarixi tozalandi.")
+    await m.answer("🧹 Suhbat tozalandi.", reply_markup=MAIN_MENU)
 
 
+# ============================================================ AI suhbat
 @chat.message(StateFilter(None), F.text, ~F.text.startswith("/"))
 async def ai_chat(m: Message):
     uid = m.from_user.id
-    is_admin = uid in cfg.admin_ids
-    if not is_admin and not cfg.public_ai:
-        return await m.answer("Bu bot yopiq.")
-    if not is_admin and time.time() - _last_msg.get(uid, 0) < 3:
+    if uid not in cfg.admin_ids and not cfg.public_ai:
         return
-    _last_msg[uid] = time.time()
+    hist = st.history.setdefault(uid, deque(maxlen=12))
     await bot.send_chat_action(m.chat.id, "typing")
-    hist = st.history.setdefault(uid, deque(maxlen=12))  # oxirgi ~6 juftlik
     try:
         answer = await ai.chat(st, list(hist), m.text)
     except Exception as e:
@@ -1154,15 +1258,26 @@ async def ai_chat(m: Message):
     await m.answer(esc(answer)[:4000])
 
 
-# ============================================================ xatolar, health, ishga tushirish
 async def on_error(event: ErrorEvent):
-    await report_error("handler", event.exception)
-    return True
+    await report_error("bot", event.exception)
 
 
-async def start_web():
-    async def health(_):
-        return web.json_response({"status": "ok"})
+# ============================================================ health server + main
+async def health(_request):
+    return web.json_response({"status": "ok", "bot": "instaai", "queue": len(st.queue)})
+
+
+async def main():
+    global bot, ig, ai, http
+    http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
+    bot = Bot(cfg.telegram_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    ig = InstagramClient(cfg, http)
+    ai = AIService(cfg, http)
+
+    dp = Dispatcher(storage=MemoryStorage())
+    dp.include_router(admin)
+    dp.include_router(chat)
+    dp.errors.register(on_error)
 
     app = web.Application()
     app.router.add_get("/", health)
@@ -1170,45 +1285,17 @@ async def start_web():
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
-    log.info("Health-check %s portda ishlayapti", cfg.port)
-    return runner
+    log.info("Health server: port %s", cfg.port)
 
-
-async def self_ping(session: aiohttp.ClientSession):
-    """Render bepul tarifida 15 daqiqa so'rovsiz qolsa servis uxlaydi: o'z-o'zini uyg'otib turamiz.
-    (Qo'shimcha ishonch uchun UptimeRobot'dan ham /health ga ping qo'yish tavsiya etiladi.)"""
-    if not cfg.external_url:
-        return
-    while True:
-        await asyncio.sleep(600)
-        try:
-            async with session.get(cfg.external_url.rstrip("/") + "/health"):
-                pass
-        except Exception as e:
-            log.warning("Self-ping xatosi: %s", e)
-
-
-async def main():
-    global bot, ig, ai
-    session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90))
-    bot = Bot(cfg.telegram_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    ig, ai = InstagramClient(cfg, session), AIService(cfg, session)
-    dp = Dispatcher(storage=MemoryStorage())
-    dp.include_router(admin)
-    dp.include_router(chat)
-    dp.errors.register(on_error)
-
-    runner = await start_web()
-    tasks = [asyncio.create_task(t) for t in (comments_loop(), scheduler_loop(), self_ping(session))]
+    tasks = [asyncio.create_task(comments_loop()), asyncio.create_task(scheduler_loop())]
     try:
-        await bot.delete_webhook(drop_pending_updates=True)
-        log.info("Bot ishga tushdi")
+        await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         for t in tasks:
             t.cancel()
         await runner.cleanup()
-        await session.close()
+        await http.close()
         await bot.session.close()
 
 
