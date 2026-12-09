@@ -368,6 +368,35 @@ class InstagramClient:
         }, token=tok)
         return r.get("data", [])
 
+    async def dm_diagnose(self) -> list:
+        """DM ulanishini bosqichma-bosqich tekshiradi. [(ok, matn), ...]"""
+        out = []
+        try:
+            info = await self.account_info()
+            out.append((True, f"Instagram akkaunt: @{info.get('username')}"))
+        except Exception as e:
+            out.append((False, f"Instagram akkaunt: {e}"))
+            return out
+        if "graph.instagram.com" in self.cfg.graph_host:
+            out.append((True, "Rejim: Instagram Login (Page kerak emas)"))
+        else:
+            pid = self.cfg.fb_page_id or "(kiritilmagan, avtomatik qidiriladi)"
+            try:
+                self._page = None
+                pid, tok = await self._page_ctx()
+                out.append((True, f"Facebook Page: {pid}"))
+                out.append((bool(tok), "Page tokeni olindi" if tok else
+                            "Page tokeni olinmadi (System User tokeni to'g'ridan-to'g'ri ishlatiladi)"))
+            except Exception as e:
+                out.append((False, f"Facebook Page ({pid}): {e}"))
+                return out
+        try:
+            convs = await self.dm_conversations(5)
+            out.append((True, f"DM suhbatlar o'qildi: {len(convs)} ta"))
+        except Exception as e:
+            out.append((False, f"DM suhbatlarni o'qish: {e}"))
+        return out
+
     async def send_dm(self, recipient_id: str, text: str) -> dict:
         pid, tok = await self._page_ctx()
         text = text.encode("utf-8")[:950].decode("utf-8", errors="ignore")
@@ -627,6 +656,15 @@ http: aiohttp.ClientSession = None
 # ============================================================ yordamchilar
 def esc(t) -> str:
     return html.escape(str(t if t is not None else ""))
+
+
+async def safe_edit(msg, text, **kw):
+    """edit_text, lekin 'message is not modified' xatosini e'tiborsiz qoldiradi."""
+    try:
+        return await msg.edit_text(text, **kw)
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            raise
 
 
 def ikb(rows) -> InlineKeyboardMarkup:
@@ -987,7 +1025,7 @@ async def cb_comment(cq: CallbackQuery, state: FSMContext):
             await ig.reply_comment(cid, text)
             st.recent_replies.append(text)
             st.pending.pop(cid, None)
-            await cq.message.edit_text(cq.message.html_text + f"\n\n✅ <b>Yuborildi:</b> {esc(text)}")
+            await safe_edit(cq.message, cq.message.html_text + f"\n\n✅ <b>Yuborildi:</b> {esc(text)}")
         except Exception as e:
             await cq.message.answer(f"❌ <code>{esc(friendly_err(e))}</code>")
 
@@ -1289,7 +1327,7 @@ async def cb_dm(cq: CallbackQuery, state: FSMContext):
             await state.set_state(Cfg.dmtext)
             await cq.message.answer("✏️ Belgilangan javob matnini yozing (bekor qilish: /cancel):")
         text, kb = dm_menu()
-        await cq.message.edit_text(text, reply_markup=kb)
+        await safe_edit(cq.message, text, reply_markup=kb)
         return await cq.answer("Saqlandi")
     if action == "text":
         await state.set_state(Cfg.dmtext)
@@ -1298,15 +1336,25 @@ async def cb_dm(cq: CallbackQuery, state: FSMContext):
     if action == "now":
         await cq.answer("Tekshirilmoqda…")
         try:
-            n = await check_dms() if st.dm_mode != "off" else 0
-            await cq.message.answer(f"✅ Tekshirildi. Javob berilgan DM: <b>{n}</b>" if st.dm_mode != "off"
-                                    else "DM rejimi o'chiq. Avval rejimni yoqing.")
+            lines = await ig.dm_diagnose()
         except Exception as e:
-            await cq.message.answer(f"❌ <code>{esc(friendly_err(e))}</code>")
-        return
+            return await cq.message.answer(f"❌ <code>{esc(friendly_err(e))}</code>")
+        report = "\n".join(("✅ " if ok else "❌ ") + esc(t) for ok, t in lines)
+        all_ok = all(ok for ok, _ in lines[:1]) and not any(
+            (not ok) and ("Page tokeni" not in t) for ok, t in lines)
+        extra = ""
+        if all_ok and st.dm_mode != "off":
+            try:
+                n = await check_dms()
+                extra = f"\n\n📨 Javob berilgan DM: <b>{n}</b>"
+            except Exception as e:
+                extra = f"\n\n❌ <code>{esc(friendly_err(e))}</code>"
+        elif all_ok:
+            extra = "\n\nℹ️ DM rejimi o'chiq: javoblar yuborilmaydi. «AI javob» yoki «Belgilangan javob» ni yoqing."
+        return await cq.message.answer("🔍 <b>DM ulanish tekshiruvi</b>\n\n" + report + extra)
     if action == "back":
         text, kb = settings_view()
-        await cq.message.edit_text(text, reply_markup=kb)
+        await safe_edit(cq.message, text, reply_markup=kb)
         return await cq.answer()
 
 
@@ -1385,15 +1433,15 @@ async def cb_settings(cq: CallbackQuery, state: FSMContext):
     if action == "auto":
         st.auto_reply = not st.auto_reply
         text, kb = settings_view()
-        await cq.message.edit_text(text, reply_markup=kb)
+        await safe_edit(cq.message, text, reply_markup=kb)
         return await cq.answer("Avto-javob " + ("yoqildi" if st.auto_reply else "o'chirildi"))
     if action == "style":
         rows = [[(name, f"cs:{key}")] for key, (name, _) in STYLES.items()]
-        await cq.message.edit_text("🎨 Javob uslubini tanlang:", reply_markup=ikb(rows))
+        await safe_edit(cq.message, "🎨 Javob uslubini tanlang:", reply_markup=ikb(rows))
         return await cq.answer()
     if action == "lang":
         rows = [[("🇺🇿 O'zbekcha", "cl:uz"), ("🇷🇺 Русский", "cl:ru")], [("🇬🇧 English", "cl:en"), ("🌐 Avto", "cl:auto")]]
-        await cq.message.edit_text("🌐 Javob tilini tanlang:", reply_markup=ikb(rows))
+        await safe_edit(cq.message, "🌐 Javob tilini tanlang:", reply_markup=ikb(rows))
         return await cq.answer()
     if action == "stop":
         await state.set_state(Cfg.stopwords)
@@ -1402,7 +1450,7 @@ async def cb_settings(cq: CallbackQuery, state: FSMContext):
         return await cq.answer()
     if action == "dm":
         text, kb = dm_menu()
-        await cq.message.edit_text(text, reply_markup=kb)
+        await safe_edit(cq.message, text, reply_markup=kb)
         return await cq.answer()
     if action == "check":
         await cq.answer("Tekshirilmoqda…")
@@ -1420,7 +1468,7 @@ async def cb_style(cq: CallbackQuery, state: FSMContext):
         await cq.message.answer("✍️ Maxsus uslub ko'rsatmasini yozing (masalan: «Yosh, hazilkash, qisqa gapir»):")
         return await cq.answer()
     text, kb = settings_view()
-    await cq.message.edit_text(text, reply_markup=kb)
+    await safe_edit(cq.message, text, reply_markup=kb)
     await cq.answer("Saqlandi")
 
 
@@ -1430,7 +1478,7 @@ async def cb_lang(cq: CallbackQuery):
     if code in ("uz", "ru", "en", "auto"):
         st.language = code
     text, kb = settings_view()
-    await cq.message.edit_text(text, reply_markup=kb)
+    await safe_edit(cq.message, text, reply_markup=kb)
     await cq.answer("Saqlandi")
 
 
