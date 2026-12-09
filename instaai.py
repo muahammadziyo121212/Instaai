@@ -6,7 +6,7 @@ MAJBURIY: TELEGRAM_BOT_TOKEN, ADMIN_TELEGRAM_IDS (vergul bilan), INSTAGRAM_ACCES
           INSTAGRAM_ACCOUNT_ID, AI_API_KEY
 IXTIYORIY: AI_PROVIDER (gemini|openai), AI_MODEL, META_APP_ID, TZ_NAME, POLL_INTERVAL, AUTO_REPLY_DEFAULT,
            REPLY_LANGUAGE (uz|ru|en|auto), STOP_WORDS, PUBLIC_AI, COMMENT_MAX_AGE_HOURS, GRAPH_VERSION,
-           IG_GRAPH_HOST, CATBOX_USERHASH
+           IG_GRAPH_HOST, CATBOX_USERHASH, DM_MODE (off|ai|fixed), DM_POLL_INTERVAL, FACEBOOK_PAGE_ID
 
 Video: bot videoni Catbox'ga yuklaydi -> to'g'ridan-to'g'ri .mp4 havola -> Instagram shu havoladan oladi.
 Render: Build `pip install -r requirements.txt`, Start `python instaai.py`, Health Check Path `/health`.
@@ -14,6 +14,7 @@ Render: Build `pip install -r requirements.txt`, Start `python instaai.py`, Heal
 
 import asyncio
 import html
+import json
 import logging
 import os
 import re
@@ -78,6 +79,9 @@ class Config:
     external_url: str
     meta_app_id: str
     catbox_userhash: str
+    dm_poll_interval: int
+    fb_page_id: str
+    dm_default_mode: str
 
 
 def load_config() -> Config:
@@ -124,6 +128,9 @@ def load_config() -> Config:
         external_url=_env("RENDER_EXTERNAL_URL"),
         meta_app_id=_env("META_APP_ID"),
         catbox_userhash=_env("CATBOX_USERHASH"),
+        dm_poll_interval=max(15, int(_env("DM_POLL_INTERVAL", "30"))),
+        fb_page_id=_env("FACEBOOK_PAGE_ID"),
+        dm_default_mode=(_env("DM_MODE", "off").lower() if _env("DM_MODE", "off").lower() in ("off", "ai", "fixed") else "off"),
     )
 
 
@@ -154,11 +161,21 @@ class BotState:
         self.queue = []                        # rejalashtirilgan videolar
         self.next_id = 1
         self.own_username = None
+        self.dm_mode = cfg.dm_default_mode        # off | ai | fixed
+        self.dm_fixed = ""                        # o'zi belgilagan javob matni
+        self.dm_seen = OrderedDict()              # ko'rib chiqilgan DM ID lari
+        self.dm_primed = False                    # birinchi skanerda eski xabarlarga javob bermaslik
+        self.dm_err = False                       # xato haqida bir marta xabar berish
 
     def mark_seen(self, cid: str):
         self.seen[cid] = True
         while len(self.seen) > 3000:
             self.seen.popitem(last=False)
+
+    def mark_dm_seen(self, mid: str):
+        self.dm_seen[mid] = True
+        while len(self.dm_seen) > 3000:
+            self.dm_seen.popitem(last=False)
 
     def add_pending(self, comment: dict):
         self.pending[comment["id"]] = comment
@@ -241,12 +258,13 @@ class InstagramClient:
         self.token = cfg.ig_token
         self.version = cfg.graph_version
         self.base = f"{cfg.graph_host}/{cfg.graph_version}"
+        self._page = None  # (page_id, page_token) — DM uchun
 
     # ---------------------------------------------------------------- asosiy so'rov
-    async def _req(self, method: str, path: str, *, params=None, data=None, retries: int = 3) -> dict:
+    async def _req(self, method: str, path: str, *, params=None, data=None, retries: int = 3, token: str = None) -> dict:
         url = f"{self.base}/{path.lstrip('/')}"
         payload = dict(params or data or {})
-        payload["access_token"] = self.token
+        payload["access_token"] = token or self.token
         last = None
         for attempt in range(retries):
             try:
@@ -313,6 +331,50 @@ class InstagramClient:
 
     async def reply_comment(self, comment_id: str, message: str) -> dict:
         return await self._req("POST", f"{comment_id}/replies", data={"message": message[:2000]})
+
+    # ---------------------------------------------------------------- DM (direct xabarlar)
+    async def _page_ctx(self):
+        """DM uchun (page_id, page_token). Instagram Login bo'lsa ("graph.instagram.com") 'me' ishlatiladi."""
+        if self._page:
+            return self._page
+        if "graph.instagram.com" in self.cfg.graph_host:
+            self._page = ("me", None)
+            return self._page
+        page_id = self.cfg.fb_page_id
+        if not page_id:
+            r = await self._req("GET", "me/accounts", params={"fields": "id,name,instagram_business_account", "limit": 50})
+            for pg in r.get("data", []):
+                if str((pg.get("instagram_business_account") or {}).get("id")) == str(self.account_id):
+                    page_id = pg["id"]
+                    break
+        if not page_id:
+            raise IGError("Instagramga ulangan Facebook Page topilmadi. Render'ga FACEBOOK_PAGE_ID qo'shing "
+                          "va tokenga 'pages_show_list' ruxsatini bering.")
+        tok = None
+        try:
+            r = await self._req("GET", page_id, params={"fields": "access_token"}, retries=1)
+            tok = r.get("access_token")
+        except IGError:
+            pass
+        self._page = (page_id, tok)
+        return self._page
+
+    async def dm_conversations(self, limit: int = 15) -> list:
+        pid, tok = await self._page_ctx()
+        r = await self._req("GET", f"{pid}/conversations", params={
+            "platform": "instagram",
+            "limit": limit,
+            "fields": "updated_time,messages.limit(6){id,created_time,from,message}",
+        }, token=tok)
+        return r.get("data", [])
+
+    async def send_dm(self, recipient_id: str, text: str) -> dict:
+        pid, tok = await self._page_ctx()
+        text = text.encode("utf-8")[:950].decode("utf-8", errors="ignore")
+        data = {"recipient": json.dumps({"id": str(recipient_id)}), "message": json.dumps({"text": text})}
+        if pid != "me":
+            data["messaging_type"] = "RESPONSE"
+        return await self._req("POST", f"{pid}/messages", data=data, token=tok)
 
     # ---------------------------------------------------------------- Reels joylash
     async def publish_reel(self, *, caption: str = "", video_url: str = None, video_bytes: bytes = None) -> str:
@@ -512,6 +574,24 @@ class AIService:
         text = await self._complete(system, [{"role": "user", "content": prompt}], temperature=1.0, max_tokens=400)
         return text.strip().strip('"“”').strip()[:400]
 
+    async def dm_reply(self, st, history: list, user_text: str) -> str:
+        system = self.system_prompt(
+            st,
+            "Instagram direct (DM) xabariga javob yozasan: 1-3 qisqa gap, tabiiy va insoniy, suhbat kontekstini hisobga ol. "
+            "Narx, va'da yoki shaxsiy ma'lumot berma; bilmasang, egasi tez orada javob berishini ayt. "
+            "Faqat javob matnini qaytar, tushuntirish yoki qo'shtirnoq qo'shma.",
+        )
+        merged = []
+        for m in list(history) + [{"role": "user", "content": user_text}]:
+            if merged and merged[-1]["role"] == m["role"]:
+                merged[-1]["content"] += "\n" + m["content"]
+            else:
+                merged.append(dict(m))
+        while merged and merged[0]["role"] != "user":
+            merged.pop(0)
+        text = await self._complete(system, merged, temperature=0.9, max_tokens=500)
+        return text.strip().strip('"“”').strip()[:900]
+
     async def caption(self, st, description: str) -> str:
         system = self.system_prompt(
             st,
@@ -620,6 +700,7 @@ class Post(StatesGroup):
 class Cfg(StatesGroup):
     prompt = State()
     stopwords = State()
+    dmtext = State()
 
 
 class Reply(StatesGroup):
@@ -1106,6 +1187,136 @@ async def do_publish(item: dict, status: Message = None):
             await notify_admins("🗓 Rejalashtirilgan video joylanmadi.\n" + text)
 
 
+# ============================================================ DM (direct xabarlar)
+DM_MODES = {"off": "🚫 O'chiq", "ai": "🤖 AI javob", "fixed": "📌 Belgilangan javob"}
+
+
+def _is_me(sender: dict) -> bool:
+    return (str(sender.get("id")) == str(ig.account_id)
+            or (sender.get("username") or "").lower() == (st.own_username or "x"))
+
+
+async def handle_dm(msgs: list, last: dict, sender: dict):
+    username = sender.get("username") or sender.get("id") or "?"
+    text_in = (last.get("message") or "").strip() or "(rasm, video, story yoki post yuborildi)"
+    try:
+        if st.dm_mode == "fixed":
+            if not st.dm_fixed:
+                raise IGError("Belgilangan javob matni kiritilmagan (Sozlamalar → DM).")
+            reply = st.dm_fixed.replace("{username}", str(username))
+        else:
+            hist = [{"role": "assistant" if _is_me(m.get("from") or {}) else "user",
+                     "content": (m.get("message") or "(media)")} for m in msgs[:-1][-5:]]
+            reply = await ai.dm_reply(st, hist, text_in)
+            st.recent_replies.append(reply)
+        await ig.send_dm(sender["id"], reply)
+        await notify_admins(f"📩 <b>DM javobi</b> → @{esc(username)}\n«{esc(text_in)[:300]}»\n↪️ {esc(reply)[:600]}")
+    except Exception as e:
+        await notify_admins(f"⚠️ DM javob yuborilmadi (@{esc(username)}):\n<code>{esc(friendly_err(e))[:500]}</code>")
+
+
+async def check_dms() -> int:
+    if st.own_username is None:
+        st.own_username = ((await ig.account_info()).get("username") or "").lower()
+    convs = await ig.dm_conversations(15)
+    now = datetime.now(timezone.utc)
+    # birinchi skanerda faqat oxirgi 10 daqiqadagi xabarlarga javob beramiz (eski chatlarga yozib yubormaslik uchun)
+    cutoff = now - (timedelta(hours=23) if st.dm_primed else timedelta(minutes=10))
+    handled = 0
+    for conv in convs:
+        msgs = (conv.get("messages") or {}).get("data") or []
+        if not msgs:
+            continue
+        msgs.sort(key=lambda m: m.get("created_time") or "")
+        last = msgs[-1]
+        mid = last.get("id")
+        if not mid or mid in st.dm_seen:
+            continue
+        st.mark_dm_seen(mid)
+        sender = last.get("from") or {}
+        if _is_me(sender) or not sender.get("id"):
+            continue
+        ts = parse_ts(last.get("created_time"))
+        if ts and ts < cutoff:
+            continue
+        await handle_dm(msgs, last, sender)
+        handled += 1
+        await asyncio.sleep(3)
+    st.dm_primed = True
+    return handled
+
+
+async def dm_loop():
+    await asyncio.sleep(20)
+    while True:
+        try:
+            if st.dm_mode != "off":
+                await check_dms()
+                st.dm_err = False
+        except Exception as e:
+            log.error("DM tekshirish xatosi: %s", e)
+            if not st.dm_err:  # bir xil xato haqida faqat bir marta xabar beramiz
+                st.dm_err = True
+                await notify_admins("⚠️ <b>DM tekshirish xatosi</b>:\n<code>" + esc(friendly_err(e))[:600] + "</code>\n"
+                                    "Tokenda <i>instagram_manage_messages</i> va <i>pages_manage_metadata</i> ruxsati bo'lishi kerak; "
+                                    "Instagram ilovasida «Xabarlarga ruxsat» (connected tools) yoqilgan bo'lsin.")
+        await asyncio.sleep(cfg.dm_poll_interval)
+
+
+def dm_menu():
+    fixed = esc(st.dm_fixed) if st.dm_fixed else "<i>(kiritilmagan)</i>"
+    text = (f"📩 <b>DM (direct xabarlar)</b>\n\nRejim: <b>{DM_MODES[st.dm_mode]}</b>\n\n"
+            f"📌 Belgilangan javob:\n{fixed}\n\n"
+            "<i>Story javoblari, story/post yuborishlar ham DM bo'lib keladi — ularga ham shu rejim ishlaydi. "
+            "Matnda <code>{username}</code> yozsangiz, o'rniga foydalanuvchi nomi qo'yiladi.</i>")
+    kb = ikb([
+        [("🚫 O'chiq", "dm:off"), ("🤖 AI javob", "dm:ai")],
+        [("📌 Belgilangan javob", "dm:fixed")],
+        [("✏️ Javob matnini yozish", "dm:text")],
+        [("🔍 Hozir tekshirish", "dm:now"), ("⬅️ Orqaga", "dm:back")],
+    ])
+    return text, kb
+
+
+@admin.callback_query(F.data.startswith("dm:"))
+async def cb_dm(cq: CallbackQuery, state: FSMContext):
+    action = cq.data.split(":")[1]
+    if action in ("off", "ai", "fixed"):
+        st.dm_mode = action
+        st.dm_primed = False
+        st.dm_err = False
+        if action == "fixed" and not st.dm_fixed:
+            await state.set_state(Cfg.dmtext)
+            await cq.message.answer("✏️ Belgilangan javob matnini yozing (bekor qilish: /cancel):")
+        text, kb = dm_menu()
+        await cq.message.edit_text(text, reply_markup=kb)
+        return await cq.answer("Saqlandi")
+    if action == "text":
+        await state.set_state(Cfg.dmtext)
+        await cq.message.answer("✏️ Belgilangan javob matnini yozing (bekor qilish: /cancel):")
+        return await cq.answer()
+    if action == "now":
+        await cq.answer("Tekshirilmoqda…")
+        try:
+            n = await check_dms() if st.dm_mode != "off" else 0
+            await cq.message.answer(f"✅ Tekshirildi. Javob berilgan DM: <b>{n}</b>" if st.dm_mode != "off"
+                                    else "DM rejimi o'chiq. Avval rejimni yoqing.")
+        except Exception as e:
+            await cq.message.answer(f"❌ <code>{esc(friendly_err(e))}</code>")
+        return
+    if action == "back":
+        text, kb = settings_view()
+        await cq.message.edit_text(text, reply_markup=kb)
+        return await cq.answer()
+
+
+@admin.message(Cfg.dmtext, F.text, ~F.text.startswith("/"), ~F.text.in_(MENU_TEXTS))
+async def set_dmtext(m: Message, state: FSMContext):
+    st.dm_fixed = m.text.strip()[:900]
+    await state.clear()
+    await m.answer("✅ Belgilangan javob saqlandi:\n" + esc(st.dm_fixed), reply_markup=MAIN_MENU)
+
+
 # ============================================================ navbat
 async def scheduler_loop():
     await asyncio.sleep(15)
@@ -1149,12 +1360,13 @@ def settings_view():
         f"🎨 Uslub: <b>{esc(STYLES[st.style][0])}</b>\n"
         f"🌐 Til: <b>{esc(st.language)}</b>\n"
         f"⛔ Stop-so'zlar: {esc(', '.join(sorted(st.stop_words)) or '—')}\n"
+        f"📩 DM javob: <b>{DM_MODES[st.dm_mode]}</b>\n"
         f"⏱ Izoh tekshiruvi: har {cfg.poll_interval} soniyada"
     )
     kb = ikb([
         [(f"🤖 Avto-javobni {'o‘chirish' if st.auto_reply else 'yoqish'}", "cf:auto")],
         [("🎨 Uslub", "cf:style"), ("🌐 Til", "cf:lang")],
-        [("⛔ Stop-so'zlar", "cf:stop")],
+        [("⛔ Stop-so'zlar", "cf:stop"), ("📩 DM", "cf:dm")],
         [("🔌 Ulanishni tekshirish", "cf:check")],
     ])
     return text, kb
@@ -1187,6 +1399,10 @@ async def cb_settings(cq: CallbackQuery, state: FSMContext):
         await state.set_state(Cfg.stopwords)
         await cq.message.answer("⛔ Stop-so'zlarni vergul bilan yozing (masalan: <code>spam, reklama, link</code>).\n"
                                 "Tozalash uchun <code>-</code> yuboring.")
+        return await cq.answer()
+    if action == "dm":
+        text, kb = dm_menu()
+        await cq.message.edit_text(text, reply_markup=kb)
         return await cq.answer()
     if action == "check":
         await cq.answer("Tekshirilmoqda…")
@@ -1287,7 +1503,7 @@ async def main():
     await web.TCPSite(runner, "0.0.0.0", cfg.port).start()
     log.info("Health server: port %s", cfg.port)
 
-    tasks = [asyncio.create_task(comments_loop()), asyncio.create_task(scheduler_loop())]
+    tasks = [asyncio.create_task(comments_loop()), asyncio.create_task(scheduler_loop()), asyncio.create_task(dm_loop())]
     try:
         await bot.delete_webhook(drop_pending_updates=False)
         await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
