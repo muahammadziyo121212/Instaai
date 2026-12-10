@@ -7,6 +7,7 @@ MAJBURIY: TELEGRAM_BOT_TOKEN, ADMIN_TELEGRAM_IDS (vergul bilan), INSTAGRAM_ACCES
 IXTIYORIY: AI_PROVIDER (gemini|openai), AI_MODEL, META_APP_ID, TZ_NAME, POLL_INTERVAL, AUTO_REPLY_DEFAULT,
            REPLY_LANGUAGE (uz|ru|en|auto), STOP_WORDS, PUBLIC_AI, COMMENT_MAX_AGE_HOURS, GRAPH_VERSION,
            IG_GRAPH_HOST, CATBOX_USERHASH, DM_MODE (off|ai|fixed), DM_POLL_INTERVAL, FACEBOOK_PAGE_ID
+QO'SHIMCHA (extras.py): DAILY_REPORT, WEEKLY_REPORT, HIDE_SPAM, REPORT_HOUR
 
 Video: bot videoni Catbox'ga yuklaydi -> to'g'ridan-to'g'ri .mp4 havola -> Instagram shu havoladan oladi.
 Render: Build `pip install -r requirements.txt`, Start `python instaai.py`, Health Check Path `/health`.
@@ -18,6 +19,7 @@ import json
 import logging
 import os
 import re
+import sys
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -651,6 +653,7 @@ bot: Bot = None
 ig: InstagramClient = None
 ai: AIService = None
 http: aiohttp.ClientSession = None
+EXTRAS = None  # extras.py moduli (main() ichida ulanadi)
 
 
 # ============================================================ yordamchilar
@@ -970,7 +973,14 @@ async def check_comments() -> int:
         st.mark_seen(c["id"])
         low = (c.get("text") or "").lower()
         if any(w in low for w in st.stop_words):
-            await notify_comment(c, "\n⛔ <i>Taqiqlangan so'z bor — avto-javob berilmadi.</i>")
+            hidden = False
+            if EXTRAS is not None:
+                try:
+                    hidden = await EXTRAS.on_spam(c)
+                except Exception as e:
+                    log.warning("Izohni yashirib bo'lmadi: %s", e)
+            await notify_comment(c, "\n⛔ <i>Taqiqlangan so'z bor — avto-javob berilmadi.</i>"
+                                 + ("\n🙈 <i>Izoh Instagramda yashirildi.</i>" if hidden else ""))
         elif st.auto_reply:
             try:
                 await auto_reply(c)
@@ -1532,13 +1542,19 @@ async def health(_request):
 
 
 async def main():
-    global bot, ig, ai, http
+    global bot, ig, ai, http, EXTRAS
     http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60))
     bot = Bot(cfg.telegram_token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     ig = InstagramClient(cfg, http)
     ai = AIService(cfg, http)
 
     dp = Dispatcher(storage=MemoryStorage())
+    try:  # qo'shimcha funksiyalar (extras.py): xato bo'lsa ham asosiy bot ishlayveradi
+        import extras
+        extras.setup(sys.modules[__name__], dp)
+        EXTRAS = extras
+    except Exception as e:
+        log.error("extras.py ulanmadi: %s", e, exc_info=e)
     dp.include_router(admin)
     dp.include_router(chat)
     dp.errors.register(on_error)
