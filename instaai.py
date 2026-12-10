@@ -805,12 +805,46 @@ def _ok(x):
     return None if isinstance(x, Exception) else x
 
 
+async def media_totals(since: int, until: int) -> dict:
+    """Akkaunt umumiy insights ishlamasa: oraliqdagi postlar statistikasini yig'ib hisoblaydi."""
+    media = await ig.get_media(50)
+    keep = []
+    for x in media:
+        ts = parse_ts(x.get("timestamp"))
+        if ts and since <= ts.timestamp() < until:
+            keep.append(x)
+    sem = asyncio.Semaphore(4)
+
+    async def one(x):
+        async with sem:
+            return await ig.media_insights(x["id"])
+
+    res = await asyncio.gather(*[one(x) for x in keep], return_exceptions=True)
+    tot = {k: 0 for k in ("reach", "views", "likes", "comments", "shares", "saves", "total_interactions")}
+    for r in res:
+        if isinstance(r, Exception):
+            continue
+        for src, dst in (("reach", "reach"), ("views", "views"), ("likes", "likes"), ("comments", "comments"),
+                         ("shares", "shares"), ("saved", "saves"), ("total_interactions", "total_interactions")):
+            tot[dst] += r.get(src) or 0
+    out = {"profile_views": None, "accounts_engaged": None}
+    out.update(tot)
+    return out
+
+
 async def build_stats(title: str, cur: tuple, prev: tuple, prev_label: str):
     c, p, info, fd = await asyncio.gather(
         ig.account_totals(*cur), ig.account_totals(*prev), ig.account_info(), ig.follower_delta(*cur), return_exceptions=True)
     if isinstance(info, Exception):
         raise info
     c, p, fd = _ok(c) or {}, _ok(p) or {}, _ok(fd)
+    used_media = False
+    if not any(v is not None for v in c.values()):  # umumiy insights yopiq (#10) -> postlar bo'yicha yig'indi
+        try:
+            c, p = await asyncio.gather(media_totals(*cur), media_totals(*prev))
+            used_media = True
+        except Exception as e:
+            log.warning("media_totals xatosi: %s", e)
     html_lines, plain = [f"<b>{title}</b>", f"@{esc(info.get('username'))} · {info.get('followers_count')} follower"], [title]
     got = False
     for key, label in LABELS:
@@ -827,6 +861,8 @@ async def build_stats(title: str, cur: tuple, prev: tuple, prev_label: str):
         html_lines.append("\nKo'rsatkichlar olinmadi. Tokenda <i>insights</i> ruxsati borligini tekshiring.")
     else:
         html_lines.append(f"\n<i>Foiz: {prev_label} bilan solishtirma</i>")
+        if used_media:
+            html_lines.append("<i>ℹ️ Raqamlar shu davrda joylangan postlar bo'yicha yig'indi (akkaunt umumiy statistikasi Meta tomonidan yopiq).</i>")
     return "\n".join(html_lines), "\n".join(plain)
 
 
